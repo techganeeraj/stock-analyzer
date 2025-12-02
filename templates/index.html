@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stock Price Checker</title>
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="container">
+        <div class="main-content">
+            <div class="stock-checker">
+                <h1>Stock Price Checker</h1>
+                <div class="search-box">
+                    <input type="text" id="stockSymbol" placeholder="Enter stock symbol...">
+                    <button onclick="checkStock()">Check Price</button>
+                </div>
+                <div class="result" id="result"></div>
+                <div class="stock-lists">
+                    <div class="us-stocks">
+                        <h3>US Stocks</h3>
+                        <ul>
+                            <li>AAPL (Apple)</li>
+                            <li>MSFT (Microsoft)</li>
+                            <li>GOOGL (Google)</li>
+                            <li>AMZN (Amazon)</li>
+                            <li>META (Meta/Facebook)</li>
+                        </ul>
+                    </div>
+                    <div class="indian-stocks">
+                        <h3>Indian Stocks (Add .NS)</h3>
+                        <ul>
+                            <li>RELIANCE.NS (Reliance)</li>
+                            <li>TCS.NS (Tata Consultancy)</li>
+                            <li>INFY.NS (Infosys)</li>
+                            <li>HDFCBANK.NS (HDFC Bank)</li>
+                            <li>ICICIBANK.NS (ICICI Bank)</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="chat-section">
+            <div class="chat-header">
+                <h2>Chat Assistant</h2>
+            </div>
+            <div class="chat-messages" id="chatMessages">
+                <div class="message bot">
+                    Hello! I can help you find stock prices. Try entering a stock symbol from the list.
+                </div>
+            </div>
+            <div class="chat-input">
+                <input type="text" id="chatInput" placeholder="Type your message...">
+                <button onclick="sendMessage()">Send</button>
+            </div>
+        </div>
+    </div>
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html> 

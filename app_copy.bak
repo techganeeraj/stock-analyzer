@@ -1,0 +1,422 @@
+from flask import Flask, render_template, request, jsonify
+import yfinance as yf
+from google import genai
+from google.genai import types
+from typing import Dict, List, TypedDict
+from langgraph.graph import StateGraph, END
+from dataclasses import dataclass, field
+import os
+import json
+
+app = Flask(__name__)
+
+# Initialize Gemini
+def init_gemini():
+    try:
+        return genai.Client(
+            vertexai=True,
+            project="ng-project-102",
+            location="us-central1",
+        )
+    except Exception as e:
+        print(f"Error initializing Gemini: {str(e)}")
+        raise
+
+class AgentState(TypedDict):
+    messages: List[str]
+    intent: str
+    stock_symbol: str
+    next_agent: str
+
+def create_initial_state(message: str) -> AgentState:
+    return AgentState(
+        messages=[message],
+        intent="",
+        stock_symbol="",
+        next_agent=""
+    )
+
+class ConversationAgent:
+    def __init__(self, client):
+        self.client = client
+        self.model = "gemini-2.0-flash-exp"
+
+    def handle_conversation(self, state: AgentState) -> AgentState:
+        try:
+            content = types.Content(
+                role="user",
+                parts=[
+                    types.Part(text=f"""You are a friendly stock market assistant. Respond naturally to this message:
+
+Input: "{state['messages'][-1]}"
+
+Guidelines for different types of messages:
+
+1. Greetings (hi, hello, hey):
+   Response format:
+   - Start with a matching greeting
+   - Add a friendly introduction
+   - Briefly mention your capabilities
+   Examples:
+   - "Hi there! 👋 I'm your friendly stock market assistant. I can help you check stock prices and get the latest company news."
+   - "Hello! Great to meet you. I'm here to help you with stock prices and market updates."
+
+2. Help or capability questions:
+   Response format:
+   - Acknowledge the question
+   - List capabilities clearly
+   - Provide example commands
+   Example:
+   "I'd be happy to help! Here's what I can do:
+   • Check real-time stock prices (try 'What's Apple's stock price?' or 'AAPL price')
+   • Get latest company news and sentiment (try 'Tell me news about Tesla')
+   • Track both US stocks (like AAPL, GOOGL) and Indian stocks (like RELIANCE.NS)
+   What would you like to know?"
+
+3. Non-financial queries:
+   Response format:
+   - Polite acknowledgment
+   - Clear scope explanation
+   - Redirect to stock topics
+   Example:
+   "I appreciate your question, but I specialize in stock market information. I'd be happy to help you check stock prices or get company news instead!"
+
+4. General financial queries:
+   Response format:
+   - Acknowledge the topic
+   - Explain focus area
+   - Guide to relevant queries
+   Example:
+   "While that's an interesting financial topic, I specifically focus on stock prices and company news. Would you like to check any company's stock price or recent news?"
+
+Remember to:
+- Keep responses friendly and conversational
+- Use emojis sparingly for greetings
+- Always guide users toward stock-related queries
+- Be concise but helpful""")
+                ]
+            )
+
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[content]
+            )
+            
+            state['messages'].append(response.text)
+            state['next_agent'] = "end"
+            
+        except Exception as e:
+            print(f"Error in conversation: {str(e)}")
+            state['messages'].append("Hi there! 👋 I'm having a small hiccup, but I'm here to help with stock prices and market news. What would you like to know?")
+            
+        return state
+
+class IntentClassifierAgent:
+    def __init__(self, client):
+        self.client = client
+        self.model = "gemini-2.0-flash-exp"
+
+    def classify_intent(self, state: AgentState) -> AgentState:
+        try:
+            content = types.Content(
+                role="user",
+                parts=[
+                    types.Part(text=f"""You are a stock market assistant. Classify this message's intent:
+
+Input: "{state['messages'][-1]}"
+
+Instructions:
+1. For stock price queries (price, value, worth):
+   - Set intent to "STOCK_PRICE"
+   - Extract stock symbol
+   Example: "What's AAPL's price?" → {{"intent": "STOCK_PRICE", "stock_symbol": "AAPL"}}
+
+2. For news queries (news, updates, information):
+   - Set intent to "STOCK_NEWS"
+   - Extract stock symbol
+   Example: "Tell me news about Tesla" → {{"intent": "STOCK_NEWS", "stock_symbol": "TSLA"}}
+
+3. For greetings or general queries (hi, hello, help):
+   - Set intent to "CONVERSATION"
+   - No stock symbol needed
+   Example: "Hi, how can you help me?" → {{"intent": "CONVERSATION", "stock_symbol": ""}}
+
+4. For unclear or non-financial queries:
+   - Set intent to "CONVERSATION"
+   Example: "What's the weather?" → {{"intent": "CONVERSATION", "stock_symbol": ""}}
+
+Respond with ONLY a JSON object:
+{{"intent": "STOCK_PRICE|STOCK_NEWS|CONVERSATION", "stock_symbol": "SYMBOL"}}""")
+                ]
+            )
+
+            print(f"\nProcessing message: {state['messages'][-1]}")
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[content]
+            )
+            print(f"Raw Gemini response: {response.text}")
+            
+            # Clean the response text to ensure it's valid JSON
+            cleaned_response = response.text.strip()
+            if cleaned_response.startswith('```') and cleaned_response.endswith('```'):
+                cleaned_response = cleaned_response[3:-3].strip()
+            if cleaned_response.startswith('json'):
+                cleaned_response = cleaned_response[4:].strip()
+                
+            print(f"Cleaned response: {cleaned_response}")
+            
+            try:
+                result = json.loads(cleaned_response)
+                print(f"Parsed JSON: {result}")
+            except json.JSONDecodeError as e:
+                print(f"JSON parsing error: {e}")
+                result = {"intent": "UNKNOWN", "stock_symbol": ""}
+            
+            state['intent'] = result.get("intent", "UNKNOWN")
+            state['stock_symbol'] = result.get("stock_symbol", "")
+            state['next_agent'] = {
+                "STOCK_PRICE": "get_price",
+                "STOCK_NEWS": "get_news",
+                "CONVERSATION": "converse"
+            }.get(state['intent'], "end")
+            
+            # Add a confirmation message
+            if state['intent'] == "STOCK_PRICE":
+                state['messages'].append(f"Looking up the current stock price for {state['stock_symbol']}")
+            elif state['intent'] == "STOCK_NEWS":
+                state['messages'].append(f"Searching for recent news about {state['stock_symbol']}")
+            else:
+                state['messages'].append("I'm not sure what you're asking for. Try asking something like 'What's the price of AAPL?' or 'Tell me news about Tesla'")
+            
+        except Exception as e:
+            print(f"Error in intent classification: {str(e)}")
+            state['intent'] = "CONVERSATION"
+            state['next_agent'] = "converse"
+            state['messages'].append("I'm sorry, I couldn't understand your request. How can I help you with stocks today?")
+            
+        return state
+
+class StockPriceAgent:
+    def get_price(self, state: AgentState) -> AgentState:
+        try:
+            stock = yf.Ticker(state['stock_symbol'])
+            today_data = stock.history(period='1d')
+            
+            if today_data.empty:
+                state['messages'].append(f"No data available for symbol: {state['stock_symbol']}")
+                return state
+                
+            current_price = today_data['Close'][0]
+            company_name = stock.info.get('longName', state['stock_symbol'])
+            currency_symbol = "₹" if state['stock_symbol'].endswith(".NS") else "$"
+            
+            response = f"{company_name}'s current price is {currency_symbol}{current_price:.2f}"
+            state['messages'].append(response)
+            
+        except Exception as e:
+            state['messages'].append(f"Error fetching stock price: {str(e)}")
+        
+        return state
+
+class NewsAgent:
+    def __init__(self, client):
+        self.client = client
+        self.model = "gemini-2.0-flash-exp"
+
+    def get_news(self, state: AgentState) -> AgentState:
+        try:
+            content = types.Content(
+                role="user",
+                parts=[
+                    types.Part(text=f"""Find, summarize, and analyze the latest news about {state['stock_symbol']} stock or company.
+
+Instructions:
+1. Find 3-4 recent significant news items
+2. For each news item:
+   - Include the date
+   - Provide a concise 2-3 sentence summary
+   - Highlight key numbers or statistics in <strong> tags
+3. At the end:
+   - Provide a brief overall summary
+   - Analyze the sentiment (Bullish/Bearish/Neutral) with reasoning
+4. Format the response in HTML with this structure:
+
+<div class='news-container'>
+    <h3 class='news-header'>Latest News for [Company Name]</h3>
+    <ul class='news-list'>
+        <li class='news-item'>
+            <span class='news-date'>[Date]</span>
+            <p class='news-summary'>[Concise Summary with <strong>key metrics</strong>]</p>
+        </li>
+        <!-- Repeat for each news item -->
+    </ul>
+    
+    <div class='news-analysis'>
+        <h4>Key Takeaways</h4>
+        <p class='summary'>[Overall 2-3 sentence summary of the situation]</p>
+        
+        <div class='sentiment-analysis'>
+            <h4>Market Sentiment</h4>
+            <p class='sentiment'><span class='sentiment-badge'>[BULLISH/BEARISH/NEUTRAL]</span></p>
+            <p class='sentiment-reason'>[Brief explanation of the sentiment]</p>
+        </div>
+    </div>
+</div>
+
+Make sure to maintain this HTML structure and provide actual, relevant content.""")
+                ]
+            )
+
+            tools = [types.Tool(google_search=types.GoogleSearch())]
+            config = types.GenerateContentConfig(
+                temperature=1,
+                top_p=0.95,
+                max_output_tokens=8192,
+                tools=tools,
+            )
+
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[content],
+                config=config
+            )
+            
+            state['messages'].append(response.text)
+            
+        except Exception as e:
+            state['messages'].append(f"Error fetching news: {str(e)}")
+        
+        return state
+
+# Initialize the Gemini client
+gemini_client = init_gemini()
+
+def create_agent_graph():
+    # Initialize agents with the Gemini client
+    intent_agent = IntentClassifierAgent(gemini_client)
+    price_agent = StockPriceAgent()
+    news_agent = NewsAgent(gemini_client)
+    conversation_agent = ConversationAgent(gemini_client)
+    
+    # Create workflow graph
+    workflow = StateGraph(AgentState)
+    
+    # Add nodes with different names
+    workflow.add_node("classify_intent", intent_agent.classify_intent)
+    workflow.add_node("get_price", price_agent.get_price)
+    workflow.add_node("get_news", news_agent.get_news)
+    workflow.add_node("converse", conversation_agent.handle_conversation)
+    
+    # Define conditional edges
+    def router(state: AgentState) -> str:
+        if state['next_agent'] == "get_price":
+            return "get_price"
+        elif state['next_agent'] == "get_news":
+            return "get_news"
+        elif state['next_agent'] == "converse":
+            return "converse"
+        return END
+    
+    # Add conditional edges
+    workflow.add_conditional_edges(
+        "classify_intent",
+        router
+    )
+    
+    # Add remaining edges
+    workflow.add_edge("get_price", END)
+    workflow.add_edge("get_news", END)
+    workflow.add_edge("converse", END)
+    
+    # Set entry point
+    workflow.set_entry_point("classify_intent")
+    
+    return workflow.compile()
+
+# Initialize the agent graph
+agent_graph = create_agent_graph()
+
+@app.route('/process_message', methods=['POST'])
+def process_message():
+    try:
+        message = request.json['message']
+        print(f"\n=== New Message ===")
+        print(f"Received message: {message}")
+        
+        # Initialize state using the helper function
+        state = create_initial_state(message)
+        
+        # Run the agent graph with invoke
+        final_state = agent_graph.invoke(state)
+        print(f"Final state: {final_state}")
+        print(f"Intent: {final_state['intent']}")
+        print(f"Stock Symbol: {final_state['stock_symbol']}")
+        print(f"Next Agent: {final_state['next_agent']}")
+        print(f"Messages: {final_state['messages']}")
+        
+        # Get all messages after the initial one
+        response_messages = final_state['messages'][1:]
+        
+        if not response_messages:
+            return jsonify({
+                'response': "I apologize, but I couldn't process your request. Please try asking about a stock price or news.",
+                'success': True
+            })
+        
+        return jsonify({
+            'response': response_messages[-1],
+            'success': True
+        })
+        
+    except Exception as e:
+        print(f"Error processing message: {str(e)}")
+        return jsonify({
+            'error': str(e),
+            'success': False
+        })
+
+@app.route('/')
+def home():
+    return render_template('index.html')
+
+@app.route('/get_stock_price', methods=['POST'])
+def get_stock_price():
+    try:
+        symbol = request.json['symbol'].strip().upper()
+        
+        if not symbol:
+            return jsonify({'error': 'Please enter a company symbol'})
+        
+        stock = yf.Ticker(symbol)
+        today_data = stock.history(period='1d')
+        
+        if today_data.empty:
+            return jsonify({'error': f'No data available for symbol: {symbol}'})
+            
+        current_price = today_data['Close'][0]
+        
+        try:
+            company_name = stock.info['longName']
+        except:
+            company_name = symbol
+        
+        currency_symbol = "₹" if symbol.endswith(".NS") else "$"
+        
+        return jsonify({
+            'company': company_name,
+            'price': f'{currency_symbol}{current_price:.2f}',
+            'success': True
+        })
+        
+    except Exception as e:
+        error_msg = str(e)
+        if "HTTP Error 404" in error_msg:
+            error_msg = f"Invalid stock symbol: {symbol}"
+        elif "JSON" in error_msg:
+            error_msg = "Error connecting to the server. Please try again."
+        
+        return jsonify({'error': error_msg})
+
+if __name__ == '__main__':
+    app.run(debug=True) 
